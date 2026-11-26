@@ -128,7 +128,6 @@ function renderLossChart(epochLogs) {
 
   const epochs = epochLogs.map(log => log.epoch);
   const trainLoss = epochLogs.map(log => log.train_loss);
-  const valLoss = epochLogs.map(log => log.val_loss);
 
   lossChartInstance = new Chart(ctxLoss, {
     type: "line",
@@ -136,18 +135,9 @@ function renderLossChart(epochLogs) {
       labels: epochs,
       datasets: [
         {
-          label: "Standard Practice Errors",
+          label: "Training Loss",
           data: trainLoss,
           borderColor: "#00f2fe",
-          borderWidth: 1.5,
-          pointRadius: 0,
-          fill: false,
-          tension: 0.1
-        },
-        {
-          label: "Test Practice Errors",
-          data: valLoss,
-          borderColor: "#a78bfa",
           borderWidth: 1.5,
           pointRadius: 0,
           fill: false,
@@ -210,37 +200,41 @@ function renderBenchmarksTable(metrics) {
   `;
 }
 
+// Returns the selected backend's forecast for a region and month, or null if it has none.
+// It never substitutes a default or the other backend's value.
+function getForecast(region, month) {
+  let price, risk;
+  if (activeModelBackend === "Torch") {
+    const rows = dlData ? [...dlData.predictions, ...dlData.out_of_sample_forecasts] : [];
+    const match = rows.find(p => p.region === region && p.target_month === month);
+    if (match) ({ torch_predicted_price: price, torch_predicted_risk: risk } = match);
+  } else if (pipelineResults) {
+    const match = pipelineResults.laggedData.find(r => r.region === region && r.year_month === month);
+    if (match) ({ predicted_price: price, predicted_shortage_risk: risk } = match);
+  }
+  return Number.isFinite(price) && Number.isFinite(risk) ? { price, risk } : null;
+}
+
 // Populates the summary cards with dynamic predictions for March 2026
 function updateSummaryOverviewCards() {
   const regions = [...new Set(foodSecurityDataset.map(row => row.region))];
   regions.forEach(region => {
-    let riskVal = 5.0;
-    let priceVal = 110.0;
-    
-    if (activeModelBackend === "Torch" && dlData) {
-      const match = dlData.out_of_sample_forecasts.find(p => p.region === region && p.target_month === "2026-03");
-      if (match) {
-        riskVal = match.torch_predicted_risk;
-        priceVal = match.torch_predicted_price;
-      }
-    } else if (pipelineResults) {
-      const regionRows = pipelineResults.laggedData.filter(row => row.region === region);
-      const match = regionRows.find(row => row.year_month === "2026-03");
-      if (match) {
-        riskVal = match.predicted_shortage_risk;
-        priceVal = match.predicted_price;
-      }
-    }
+    const forecast = getForecast(region, "2026-03");
     
     const regionLower = region.toLowerCase();
-    document.getElementById(`sum-risk-${regionLower}`).textContent = `${riskVal.toFixed(1)}%`;
-    document.getElementById(`sum-price-${regionLower}`).textContent = priceVal.toFixed(1);
+    document.getElementById(`sum-risk-${regionLower}`).textContent = forecast ? `${forecast.risk.toFixed(1)}%` : "Unavailable";
+    document.getElementById(`sum-price-${regionLower}`).textContent = forecast ? forecast.price.toFixed(1) : "Unavailable";
     
     // Dynamically update card badge classes
     const cardEl = document.getElementById(`overview-card-${regionLower}`);
     const badgeEl = cardEl.querySelector(".status-badge-mini");
     
     badgeEl.className = "status-badge-mini";
+    if (!forecast) {
+      badgeEl.textContent = "UNAVAILABLE";
+      return;
+    }
+    const riskVal = forecast.risk;
     if (riskVal < 15) {
       badgeEl.textContent = "SECURE";
       badgeEl.classList.add("risk-low");
@@ -291,8 +285,9 @@ function initEventListeners() {
       
       // Reset brief terminal text to prompt selection change
       document.getElementById("briefing-text-container").innerHTML = `
-        <span class="terminal-prompt">> Region selected: <strong>${currentRegion}</strong>.<br>> Ready to generate briefing. Click 'Generate Predictive Summary' below to compile intelligence.</span>
+        <span class="terminal-prompt">> Region selected: <strong class="selected-region"></strong>.<br>> Ready to generate briefing. Click 'Generate Predictive Summary' below to compile intelligence.</span>
       `;
+      document.querySelector("#briefing-text-container .selected-region").textContent = currentRegion;
     });
   });
 
@@ -430,7 +425,8 @@ function runAIBriefingGenerator() {
   const textContainer = document.getElementById("briefing-text-container");
   
   loader.style.display = "flex";
-  textContainer.innerHTML = `<span class="terminal-prompt">> Initiating predictive query for ${currentRegion.toUpperCase()}...</span>`;
+  textContainer.innerHTML = `<span class="terminal-prompt"></span>`;
+  textContainer.firstElementChild.textContent = `> Initiating predictive query for ${currentRegion.toUpperCase()}...`;
   
   setTimeout(() => {
     loader.style.display = "none";
@@ -438,28 +434,17 @@ function runAIBriefingGenerator() {
     const regionRows = pipelineResults.laggedData.filter(row => row.region === currentRegion);
     const lastKnown = regionRows.find(row => row.year_month === "2025-12") || regionRows[regionRows.length - 1];
     
-    let m3_Price = 110.0;
-    let m3_Risk = 5.0;
-    
-    if (activeModelBackend === "Torch" && dlData) {
-      const match = dlData.out_of_sample_forecasts.find(p => p.region === currentRegion && p.target_month === "2026-03");
-      if (match) {
-        m3_Price = match.torch_predicted_price;
-        m3_Risk = match.torch_predicted_risk;
-      }
-    } else if (pipelineResults) {
-      const match = regionRows.find(row => row.year_month === "2026-03");
-      if (match) {
-        m3_Price = match.predicted_price;
-        m3_Risk = match.predicted_shortage_risk;
-      }
+    const forecast = getForecast(currentRegion, "2026-03");
+    if (!forecast) {
+      textContainer.innerHTML = `<span class="terminal-prompt">> Forecast unavailable for this region with the selected model.</span>`;
+      return;
     }
+    const m3_Price = forecast.price;
+    const m3_Risk = forecast.risk;
 
     // Determine vulnerability level
     let statusText = "SECURE (LOW RISK)";
     let statusClass = "stable";
-    let analysis = "";
-    let action = "";
     
     if (m3_Risk > 35) {
       statusText = "CRITICAL ALERT (HIGH CONSTRAINTS)";
@@ -469,33 +454,22 @@ function runAIBriefingGenerator() {
       statusClass = "caution";
     }
     
-    if (currentRegion === "US") {
-      analysis = `The United States agricultural delivery chain remains fundamentally stable. Steady vegetation health across major crops (crop harvest density: ${lastKnown.crop_yield.toFixed(1)}%) acts as a reliable buffer, maintaining projected shortage risk at a safe level of ${m3_Risk.toFixed(1)}% through Q1 2026. However, minor price inflation is predicted: the domestic Food Price Index is expected to rise from its December actual value of ${lastKnown.food_price_index.toFixed(1)} to a forecasted ${m3_Price.toFixed(1)} in March, primarily driven by domestic shipping fuel indices and macroeconomic living costs.`;
-      action = "No emergency stock release advised. Monitor transport bottlenecks and domestic diesel fuel indices for shipping shocks.";
-    } else if (currentRegion === "Ukraine") {
-      analysis = `Ukraine is projected to experience sustained supply tension due to persistent geopolitical friction (Tension index: ${lastKnown.geopolitical_risk.toFixed(2)}), which stands as the key risk driver. This keeps the supply line shortage risk elevated at ${m3_Risk.toFixed(1)}% through March 2026. Domestic crop indices remain heavily affected by transport costs, keeping the projected Food Price Index high at ${m3_Price.toFixed(1)} (up from the baseline of ${lastKnown.food_price_index.toFixed(1)}).`;
-      action = "Establish strategic trade routes in coordination with neighboring border states. Apply freight rebates to offset transit costs.";
-    } else if (currentRegion === "India") {
-      analysis = `India faces severe vulnerability risks by late Q1 2026. Model inputs reveal a combination of dry seasonal precipitation anomalies and moderate harvest contraction risks. This causes the projected food price index to surge to a high of ${m3_Price.toFixed(1)} (representing a major escalation from the December baseline of ${lastKnown.food_price_index.toFixed(1)}). Concurrently, predicted supply shortage risks escalate to a critical level of ${m3_Risk.toFixed(1)}% in March 2026, marking a severe warning indicator.`;
-      action = "Mobilize grain reserves pre-emptively to distribution hubs. Enforce strict shipping transport rebates and fuel offsets ahead of Q1 yield contraction.";
-    } else {
-      analysis = `The agricultural delivery chain for ${currentRegion} has been analyzed. Crop harvest density is estimated at ${lastKnown.crop_yield.toFixed(1)}%, with projected supply shortage risk reaching ${m3_Risk.toFixed(1)}% by March 2026. The Food Price Index is expected to follow a baseline trend, moving to a forecasted ${m3_Price.toFixed(1)} from the December actual of ${lastKnown.food_price_index.toFixed(1)}. This forecast is driven by meteorological variations, shipping costs, and regional inflation indices.`;
-      action = m3_Risk > 35 
-        ? "Mobilize food reserves pre-emptively to distribution hubs. Enforce strict shipping transport rebates and secure alternative import corridors."
-        : (m3_Risk > 15 ? "Establish strategic trade routes in coordination with trade partners. Monitor transport bottlenecks." : "No emergency actions advised. Maintain standard monitoring of local transport and energy indices.");
-    }
+    const change = m3_Price - lastKnown.food_price_index;
+    const direction = Math.abs(change) < 0.05 ? "unchanged from" : (change > 0 ? "higher than" : "lower than");
+    const analysis = `The model forecasts a Food Price Index of ${m3_Price.toFixed(1)} for March 2026, ${direction} the December 2025 value of ${lastKnown.food_price_index.toFixed(1)}. The forecast shortage risk score is ${m3_Risk.toFixed(1)}. All values come from synthetic data.`;
+    const action = "None. This prototype's output is not a basis for policy or operational decisions.";
 
     textContainer.innerHTML = `
       <div class="briefing-card ${statusClass}">
         <div class="briefing-card-title">
-          <i class="fa-solid fa-building-shield"></i> ${currentRegion.toUpperCase()} FORECAST BRIEF: ${statusText}
+          <i class="fa-solid fa-building-shield"></i> <span class="brief-region"></span> FORECAST BRIEF: ${statusText}
         </div>
         <div class="briefing-meta">
           <span>Predicted Price Index (Mar 26): <strong style="color: var(--accent-cyan);">${m3_Price.toFixed(1)}</strong></span>
           <span>Shortage Risk Score (Mar 26): <strong style="color: ${m3_Risk > 35 ? 'var(--accent-rose)' : (m3_Risk > 15 ? 'var(--accent-amber)' : 'var(--accent-emerald)')};">${m3_Risk.toFixed(1)}%</strong></span>
         </div>
         <p class="briefing-text" style="margin-bottom: 0.75rem; color: #cbd5e1; font-family: var(--font-body); font-size: 0.85rem; line-height: 1.6;">
-          <strong>AI Security Assessment:</strong><br>
+          <strong>Forecast Summary:</strong><br>
           <span id="typewriter-analysis"></span>
         </p>
         <p class="briefing-text" style="color: #ffffff; border-top: 1px dashed rgba(255, 255, 255, 0.08); padding-top: 0.5rem; font-family: var(--font-body); font-size: 0.85rem;">
@@ -504,6 +478,8 @@ function runAIBriefingGenerator() {
         </p>
       </div>
     `;
+
+    textContainer.querySelector(".brief-region").textContent = currentRegion.toUpperCase();
 
     // Typewrite the analysis text first, then typewrite the action text
     typeText(document.getElementById("typewriter-analysis"), analysis, 6, () => {
@@ -532,64 +508,64 @@ function typeText(element, text, speed, callback) {
 function switchRegion(region) {
   const regionRows = pipelineResults.laggedData.filter(row => row.region === region);
   
-  // Select the immediate upcoming forecast month (2026-01) as the active EWS snapshot
-  let snapshot = regionRows.find(row => row.year_month === "2026-01");
   const lastKnownMonth = regionRows.find(row => row.year_month === "2025-12");
   
-  if (!snapshot) snapshot = regionRows[regionRows.length - 1];
-  
-  let riskVal = Math.round(snapshot.predicted_shortage_risk || 5);
-  let priceVal = snapshot.predicted_price;
-  
-  // If PyTorch backend is selected, load PyTorch values from json out-of-sample forecast
-  if (activeModelBackend === "Torch" && dlData) {
-    const match = dlData.out_of_sample_forecasts.find(p => p.region === region && p.target_month === "2026-01");
-    if (match) {
-      riskVal = Math.round(match.torch_predicted_risk);
-      priceVal = match.torch_predicted_price;
-    }
-  }
+  const forecast = getForecast(region, "2026-01");
+  const riskVal = forecast ? Math.round(forecast.risk) : null;
+  const priceVal = forecast ? forecast.price : null;
 
-  // Shortage risk gauge update
-  document.getElementById("kpi-val-risk").textContent = `${riskVal.toFixed(1)}%`;
-  document.getElementById("gauge-txt-risk").textContent = `${riskVal}%`;
+  if (forecast) {
+    // Shortage risk gauge update
+    document.getElementById("kpi-val-risk").textContent = `${riskVal.toFixed(1)}%`;
+    document.getElementById("gauge-txt-risk").textContent = `${riskVal}%`;
   
-  const gaugeFill = document.getElementById("gauge-fill-risk");
-  const strokeDash = 226; // SVG circumference
-  const offset = strokeDash - (riskVal / 100) * strokeDash;
-  gaugeFill.style.strokeDashoffset = offset;
+    const gaugeFill = document.getElementById("gauge-fill-risk");
+    const strokeDash = 226; // SVG circumference
+    const offset = strokeDash - (riskVal / 100) * strokeDash;
+    gaugeFill.style.strokeDashoffset = offset;
   
-  let riskStatus = "Supply Line: Secure";
-  let riskSubIcon = '<i class="fa-solid fa-shield-check"></i>';
-  gaugeFill.style.stroke = "var(--accent-emerald)";
+    let riskStatus = "Supply Line: Secure";
+    let riskSubIcon = '<i class="fa-solid fa-shield-check"></i>';
+    gaugeFill.style.stroke = "var(--accent-emerald)";
   
-  if (riskVal > 65) {
-    riskStatus = "Supply Line: CRITICAL THREAT";
-    riskSubIcon = '<i class="fa-solid fa-triangle-exclamation" style="color: var(--accent-rose);"></i>';
-    gaugeFill.style.stroke = "var(--accent-rose)";
-  } else if (riskVal > 30) {
-    riskStatus = "Supply Line: CAUTION REQUIRED";
-    riskSubIcon = '<i class="fa-solid fa-circle-exclamation" style="color: var(--accent-amber);"></i>';
-    gaugeFill.style.stroke = "var(--accent-amber)";
+    if (riskVal > 65) {
+      riskStatus = "Supply Line: CRITICAL THREAT";
+      riskSubIcon = '<i class="fa-solid fa-triangle-exclamation" style="color: var(--accent-rose);"></i>';
+      gaugeFill.style.stroke = "var(--accent-rose)";
+    } else if (riskVal > 30) {
+      riskStatus = "Supply Line: CAUTION REQUIRED";
+      riskSubIcon = '<i class="fa-solid fa-circle-exclamation" style="color: var(--accent-amber);"></i>';
+      gaugeFill.style.stroke = "var(--accent-amber)";
+    }
+  
+    const riskSub = document.getElementById("kpi-sub-risk");
+    riskSub.className = `kpi-sub ${riskVal > 65 ? "up" : (riskVal > 30 ? "warning" : "down")}`;
+    riskSub.innerHTML = `${riskSubIcon} <span>${riskStatus}</span>`;
+  
+    // Price Index Card Update
+    document.getElementById("kpi-val-price").textContent = priceVal.toFixed(1);
+  
+    // Calculate MoM change relative to December 2025 actual price
+    const prevPrice = lastKnownMonth ? lastKnownMonth.food_price_index : 100.0;
+    const momPct = ((priceVal - prevPrice) / prevPrice) * 100;
+  
+    const priceSub = document.getElementById("kpi-sub-price");
+    priceSub.className = `kpi-sub ${momPct > 0 ? "up" : "down"}`;
+    priceSub.innerHTML = `
+      <i class="${momPct > 0 ? 'fa-solid fa-arrow-trend-up' : 'fa-solid fa-arrow-trend-down'}"></i>
+      <span>${momPct > 0 ? '+' : ''}${momPct.toFixed(2)}% vs Dec 25 actual</span>
+    `;
+  } else {
+    ["kpi-val-risk", "gauge-txt-risk", "kpi-val-price"].forEach(id => {
+      document.getElementById(id).textContent = "N/A";
+    });
+    document.getElementById("gauge-fill-risk").style.strokeDashoffset = 226;
+    ["kpi-sub-risk", "kpi-sub-price"].forEach(id => {
+      const el = document.getElementById(id);
+      el.className = "kpi-sub";
+      el.textContent = "Forecast unavailable";
+    });
   }
-  
-  const riskSub = document.getElementById("kpi-sub-risk");
-  riskSub.className = `kpi-sub ${riskVal > 65 ? "up" : (riskVal > 30 ? "warning" : "down")}`;
-  riskSub.innerHTML = `${riskSubIcon} <span>${riskStatus}</span>`;
-  
-  // Price Index Card Update
-  document.getElementById("kpi-val-price").textContent = priceVal.toFixed(1);
-  
-  // Calculate MoM change relative to December 2025 actual price
-  const prevPrice = lastKnownMonth ? lastKnownMonth.food_price_index : 100.0;
-  const momPct = ((priceVal - prevPrice) / prevPrice) * 100;
-  
-  const priceSub = document.getElementById("kpi-sub-price");
-  priceSub.className = `kpi-sub ${momPct > 0 ? "up" : "down"}`;
-  priceSub.innerHTML = `
-    <i class="${momPct > 0 ? 'fa-solid fa-arrow-trend-up' : 'fa-solid fa-arrow-trend-down'}"></i>
-    <span>${momPct > 0 ? '+' : ''}${momPct.toFixed(2)}% vs Dec 25 actual</span>
-  `;
   
   // Crop Yield Card Update (Display December 2025 actual yield as latest available health)
   const yieldVal = lastKnownMonth ? lastKnownMonth.crop_yield.toFixed(1) : "100.0";
@@ -889,28 +865,19 @@ function renderHeatmapTable() {
     const tdLabel = document.createElement("td");
     tdLabel.className = "heatmap-region-cell";
     let flagIcon = region === "US" ? "fa-flag-usa" : (region === "Ukraine" ? "fa-circle-info" : (region === "India" ? "fa-wheat-awn" : "fa-globe"));
-    tdLabel.innerHTML = `<i class="fa-solid ${flagIcon}"></i> ${region}`;
+    tdLabel.innerHTML = `<i class="fa-solid ${flagIcon}"></i> `;
+    tdLabel.append(region);
     tr.appendChild(tdLabel);
     
     monthLabels.forEach(monthStr => {
-      const record = pipelineResults.laggedData.find(row => row.region === region && row.year_month === monthStr);
-      
-      let riskVal = record ? record.predicted_shortage_risk : 5.0;
-      
-      if (activeModelBackend === "Torch" && dlData) {
-        if (monthStr.startsWith("2026")) {
-          const match = dlData.out_of_sample_forecasts.find(p => p.region === region && p.target_month === monthStr);
-          if (match) riskVal = match.torch_predicted_risk;
-        } else {
-          const match = dlData.predictions.find(p => p.region === region && p.target_month === monthStr);
-          if (match) riskVal = match.torch_predicted_risk;
-        }
-      }
+      const forecast = getForecast(region, monthStr);
       
       const td = document.createElement("td");
-      td.className = "heatmap-cell " + getRiskClass(riskVal);
-      td.textContent = riskVal.toFixed(0);
-      td.title = `${region} in ${monthStr}: Shortage Risk is ${riskVal.toFixed(1)}%`;
+      td.className = "heatmap-cell" + (forecast ? " " + getRiskClass(forecast.risk) : "");
+      td.textContent = forecast ? forecast.risk.toFixed(0) : "N/A";
+      td.title = forecast
+        ? `${region} in ${monthStr}: Shortage Risk is ${forecast.risk.toFixed(1)}%`
+        : `${region} in ${monthStr}: forecast unavailable`;
       
       td.addEventListener("click", () => {
         // Sync active region tabs
@@ -951,29 +918,17 @@ function renderWarnings(region) {
   const forecastMonths = ["2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02", "2026-03"];
   
   let alerts = [];
+  let available = 0;
   
   forecastMonths.forEach(monthStr => {
     const originRow = regionRows.find(r => r.year_month === monthStr);
     if (!originRow) return;
     
-    let riskVal = originRow.predicted_shortage_risk;
-    let priceVal = originRow.predicted_price;
-    
-    if (activeModelBackend === "Torch" && dlData) {
-      if (monthStr.startsWith("2026")) {
-        const match = dlData.out_of_sample_forecasts.find(p => p.region === region && p.target_month === monthStr);
-        if (match) {
-          riskVal = match.torch_predicted_risk;
-          priceVal = match.torch_predicted_price;
-        }
-      } else {
-        const match = dlData.predictions.find(p => p.region === region && p.target_month === monthStr);
-        if (match) {
-          riskVal = match.torch_predicted_risk;
-          priceVal = match.torch_predicted_price;
-        }
-      }
-    }
+    const forecast = getForecast(region, monthStr);
+    if (!forecast) return;
+    available++;
+    const riskVal = forecast.risk;
+    const priceVal = forecast.price;
     
     if (riskVal > 65.0) {
       // Find the variables from the closest actual month (Oct, Nov, Dec 2025)
@@ -999,13 +954,20 @@ function renderWarnings(region) {
   
   const countBadge = document.getElementById("ews-alert-count");
   
+  if (available === 0) {
+    countBadge.textContent = "UNAVAILABLE";
+    countBadge.style.color = "var(--accent-amber)";
+    container.innerHTML = `<div class="alert-empty"><span>Forecast unavailable for this region with the selected model.</span></div>`;
+    return;
+  }
+  
   if (alerts.length === 0) {
     countBadge.textContent = "0 ACTIVE ALERTS";
     countBadge.style.color = "var(--accent-emerald)";
     container.innerHTML = `
       <div class="alert-empty">
         <i class="fa-solid fa-circle-check"></i>
-        <span>No critical shortages predicted. Supply chains are safe.</span>
+        <span>No available forecast month exceeds the alert threshold.</span>
       </div>
     `;
     return;
@@ -1087,8 +1049,13 @@ function resetSimulatorDefaults() {
   computeSimulation();
 }
 
+// Disabled until the simulator inputs match the training units and lags.
+const SIMULATOR_ENABLED = false;
+
 // Runs real-time machine learning predictions based on simulator slider states
 function computeSimulation() {
+  if (!SIMULATOR_ENABLED) return;
+
   const temp = parseFloat(document.getElementById("sim-temp").value);
   const precip = parseFloat(document.getElementById("sim-precip").value);
   const inflation = parseFloat(document.getElementById("sim-inflation").value);
@@ -1514,17 +1481,17 @@ function createCustomUIElements(region) {
       <div class="card-border-glow"></div>
       <div class="card-main">
         <div class="card-head">
-          <h3><i class="fa-solid fa-globe"></i> ${region}</h3>
+          <h3><i class="fa-solid fa-globe"></i> <span class="region-name"></span></h3>
           <span class="status-badge-mini risk-low">SECURE</span>
         </div>
         <div class="card-body">
           <div class="overview-metric">
             <span class="metric-lbl">Shortage Risk (Mar 26):</span>
-            <span class="metric-val text-emerald" id="sum-risk-${lower}">-</span>
+            <span class="metric-val text-emerald" data-field="risk">-</span>
           </div>
           <div class="overview-metric">
             <span class="metric-lbl">Price Index (Mar 26):</span>
-            <span class="metric-val text-cyan" id="sum-price-${lower}">-</span>
+            <span class="metric-val text-cyan" data-field="price">-</span>
           </div>
         </div>
         <div class="card-foot">
@@ -1532,6 +1499,9 @@ function createCustomUIElements(region) {
         </div>
       </div>
     `;
+    card.querySelector(".region-name").textContent = region;
+    card.querySelector('[data-field="risk"]').id = `sum-risk-${lower}`;
+    card.querySelector('[data-field="price"]').id = `sum-price-${lower}`;
     grid.appendChild(card);
     
     // Overview card click listener
@@ -1553,8 +1523,9 @@ function createCustomUIElements(region) {
       
       switchRegion(currentRegion);
       document.getElementById("briefing-text-container").innerHTML = `
-        <span class="terminal-prompt">> Region selected: <strong>${currentRegion}</strong>.<br>> Ready to generate briefing. Click 'Generate Predictive Summary' below to compile intelligence.</span>
+        <span class="terminal-prompt">> Region selected: <strong class="selected-region"></strong>.<br>> Ready to generate briefing. Click 'Generate Predictive Summary' below to compile intelligence.</span>
       `;
+      document.querySelector("#briefing-text-container .selected-region").textContent = currentRegion;
     });
   }
   
@@ -1567,7 +1538,8 @@ function createCustomUIElements(region) {
     tabBtn.dataset.region = region;
     tabBtn.setAttribute("role", "tab");
     tabBtn.setAttribute("aria-selected", "false");
-    tabBtn.innerHTML = `<i class="fa-solid fa-globe"></i> ${region}`;
+    tabBtn.innerHTML = `<i class="fa-solid fa-globe"></i> `;
+    tabBtn.append(region);
     tabsContainer.appendChild(tabBtn);
   }
 }

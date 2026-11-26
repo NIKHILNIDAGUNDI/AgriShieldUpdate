@@ -168,7 +168,7 @@ def train_and_evaluate():
             train_loss += loss.item() * batch_X.size(0)
             
         train_loss /= len(train_loader.dataset)
-        epoch_logs.append({"epoch": epoch, "train_loss": float(train_loss), "val_loss": float(train_loss)})
+        epoch_logs.append({"epoch": epoch, "train_loss": float(train_loss)})
         
     # Validation evaluation predictions
     model_val.eval()

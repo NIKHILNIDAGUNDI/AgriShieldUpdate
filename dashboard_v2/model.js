@@ -3,6 +3,17 @@
 // and yields forecasting predictions and feature importances.
 // Now updated for Dual-Stage Training to forecast out-of-sample (2026-01 to 2026-03).
 
+// Seeded PRNG (mulberry32) so the forest gives the same result on every run.
+const FOREST_SEED = 42;
+let forestRandomState = FOREST_SEED;
+
+function seededRandom() {
+  forestRandomState = (forestRandomState + 0x6D2B79F5) | 0;
+  let t = Math.imul(forestRandomState ^ (forestRandomState >>> 15), 1 | forestRandomState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
 class DecisionTreeRegressor {
   constructor(maxDepth = 6, minSamplesSplit = 2) {
     this.maxDepth = maxDepth;
@@ -32,7 +43,7 @@ class DecisionTreeRegressor {
     const featuresToTry = [];
     const maxFeats = Math.max(1, Math.floor(Math.sqrt(numFeatures)));
     while (featuresToTry.length < maxFeats) {
-      const f = Math.floor(Math.random() * numFeatures);
+      const f = Math.floor(seededRandom() * numFeatures);
       if (!featuresToTry.includes(f)) featuresToTry.push(f);
     }
 
@@ -163,7 +174,7 @@ class RandomForestRegressor {
     const sampleY = [];
     const n = X.length;
     for (let i = 0; i < n; i++) {
-      const idx = Math.floor(Math.random() * n);
+      const idx = Math.floor(seededRandom() * n);
       sampleX.push(X[idx]);
       sampleY.push(y[idx]);
     }
@@ -228,6 +239,7 @@ function prepareForecastingLags(dataset, leadMonths = 3) {
 }
 
 function runModelingPipeline(dataset) {
+  forestRandomState = FOREST_SEED; // every pipeline run starts from the same state
   const leadMonths = 3;
   const laggedData = prepareForecastingLags(dataset, leadMonths);
   
